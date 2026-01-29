@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 5847c9d910a90281dfeca296d0f723a5499f0710 Mon Sep 17 00:00:00 2001
 From: Murat Parlakisik <parlakisik@gmail.com>
 Date: Mon, 27 Jan 2025 00:00:00 +0000
 Subject: [PATCH] Add Bottlerocket static IP support via userdata
@@ -17,17 +17,17 @@ The patch:
 
 Signed-off-by: Murat Parlakisik <parlakisik@gmail.com>
 ---
- pkg/services/govmomi/bottlerocket/network.go | 148 +++++++++++++++++++
- pkg/services/govmomi/service.go              |  67 ++++++++-
- 2 files changed, 214 insertions(+), 1 deletion(-)
+ pkg/services/govmomi/bottlerocket/network.go | 156 ++++++++++++++++++
+ pkg/services/govmomi/service.go              | 160 +++++++++++++++++++
+ 2 files changed, 316 insertions(+)
  create mode 100644 pkg/services/govmomi/bottlerocket/network.go
 
 diff --git a/pkg/services/govmomi/bottlerocket/network.go b/pkg/services/govmomi/bottlerocket/network.go
 new file mode 100644
-index 000000000..000000001
+index 000000000..4cf337f9b
 --- /dev/null
 +++ b/pkg/services/govmomi/bottlerocket/network.go
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,156 @@
 +package bottlerocket
 +
 +import (
@@ -48,11 +48,11 @@ index 000000000..000000001
 +
 +// InterfaceConfig holds configuration for a single network interface
 +type InterfaceConfig struct {
-+	MACAddress  string
-+	Primary     bool
-+	DHCP4       bool
-+	StaticIPv4  []string // CIDR format: "192.168.1.100/24"
-+	Gateway     string
++	MACAddress string
++	Primary    bool
++	DHCP4      bool
++	StaticIPv4 []string // CIDR format: "192.168.1.100/24"
++	Gateway    string
 +}
 +
 +// DNSConfig holds DNS configuration
@@ -109,7 +109,6 @@ index 000000000..000000001
 +func GenerateNetworkTOML(
 +	networkStatus []infrav1.NetworkStatus,
 +	networkSpecs []infrav1.NetworkDeviceSpec,
-+	ipamState map[string]infrav1.NetworkDeviceSpec,
 +) (string, error) {
 +	config := NetworkConfig{
 +		Version:    3,
@@ -186,124 +185,194 @@ index 000000000..000000001
 +	return combined
 +}
 diff --git a/pkg/services/govmomi/service.go b/pkg/services/govmomi/service.go
-index 000000001..000000002 100644
+index 6cb7793c1..fb0412259 100644
 --- a/pkg/services/govmomi/service.go
 +++ b/pkg/services/govmomi/service.go
-@@ -17,6 +17,8 @@ limitations under the License.
- package govmomi
-
- import (
-+	"bytes"
-+	"encoding/base64"
- 	"context"
+@@ -21,6 +21,7 @@ import (
+ 	"encoding/base64"
  	"fmt"
+ 	"net/http"
++	"strings"
  	"time"
-@@ -29,6 +31,7 @@ import (
+ 
+ 	"github.com/pkg/errors"
+@@ -46,6 +47,7 @@ import (
  	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/cluster"
  	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/clustermodules"
- 	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/ipam"
+ 	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/extra"
 +	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/bottlerocket"
- 	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/vcenter"
- 	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/util"
- )
-@@ -200,6 +203,17 @@ func (vms *VMService) reconcileMetadata(ctx context.Context, virtualMachineCtx *
- 		return false, nil
+ 	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/ipam"
+ 	govmominet "sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/net"
+ 	"sigs.k8s.io/cluster-api-provider-vsphere/pkg/services/govmomi/pci"
+@@ -176,6 +178,10 @@ func (vms *VMService) ReconcileVM(ctx context.Context, vmCtx *capvcontext.VMCont
+ 		return vm, err
  	}
-
-+	// Check if this is a Bottlerocket node
-+	// For Bottlerocket, we append network config to userdata instead of metadata
-+	if vms.isBottlerocketFormat(virtualMachineCtx) {
-+		updated, err := vms.reconcileBottlerocketNetwork(ctx, virtualMachineCtx)
-+		if err != nil {
-+			return false, err
-+		}
-+		// Still set metadata for non-network info, but network goes to userdata
-+		return updated, nil
+ 
++	if ok, err := vms.reconcileBottlerocketUserdata(ctx, virtualMachineCtx); err != nil || !ok {
++		return vm, err
 +	}
 +
- 	newMetadata, err := util.GetMachineMetadata(
- 		virtualMachineCtx.VSphereVM.Name,
- 		*virtualMachineCtx.VSphereVM,
-@@ -230,6 +244,58 @@ func (vms *VMService) reconcileMetadata(ctx context.Context, virtualMachineCtx *
- 	return false, nil
+ 	if err := vms.reconcileStoragePolicy(ctx, virtualMachineCtx); err != nil {
+ 		return vm, err
+ 	}
+@@ -783,3 +789,157 @@ func (vms *VMService) reconcileClusterModuleMembership(ctx context.Context, virt
+ 	}
+ 	return nil
  }
-
-+// isBottlerocketFormat checks if the VM is using Bottlerocket OS format
-+func (vms *VMService) isBottlerocketFormat(virtualMachineCtx *virtualMachineContext) bool {
-+	// Check bootstrap data format from the VM spec or bootstrap config
-+	// The format is set by CABPK based on the OS type
-+	if virtualMachineCtx.VSphereVM.Spec.BootstrapRef != nil {
-+		// Check if the bootstrap ref indicates Bottlerocket
-+		// This is typically indicated by the format field in KubeadmConfig
-+		// For now, we check if the existing userdata contains Bottlerocket markers
-+		if virtualMachineCtx.BootstrapData != nil {
-+			userData := string(virtualMachineCtx.BootstrapData)
-+			// Bottlerocket userdata contains TOML settings
-+			if strings.Contains(userData, "[settings.kubernetes]") ||
-+				strings.Contains(userData, "[settings.host-containers]") {
-+				return true
-+			}
-+		}
++
++// isBottlerocketUserdata checks if the userdata is in Bottlerocket TOML format
++func isBottlerocketUserdata(userData []byte) bool {
++	if len(userData) == 0 {
++		return false
 +	}
-+	return false
++	content := string(userData)
++	// Bottlerocket userdata contains TOML settings sections
++	return strings.Contains(content, "[settings.kubernetes]") ||
++		strings.Contains(content, "[settings.host-containers]")
 +}
 +
-+// reconcileBottlerocketNetwork handles network configuration for Bottlerocket nodes
-+// It generates network TOML and appends it to the userdata
-+func (vms *VMService) reconcileBottlerocketNetwork(ctx context.Context, virtualMachineCtx *virtualMachineContext) (bool, error) {
++// reconcileBottlerocketUserdata handles network configuration for Bottlerocket nodes
++// It generates network TOML and updates the userdata with network config
++func (vms *VMService) reconcileBottlerocketUserdata(ctx context.Context, virtualMachineCtx *virtualMachineContext) (bool, error) {
 +	log := ctrl.LoggerFrom(ctx)
++
++	vmName := virtualMachineCtx.VSphereVM.Name
++	log.V(4).Info("Checking Bottlerocket userdata reconciliation", "vm", vmName)
++
++	// Get current userdata from VM
++	currentUserdata, err := vms.getUserdata(ctx, virtualMachineCtx)
++	if err != nil {
++		log.Error(err, "Failed to get userdata from VM", "vm", vmName)
++		return false, err
++	}
++
++	log.V(4).Info("Retrieved userdata from VM", "vm", vmName, "userdataLength", len(currentUserdata))
++
++	// Check if this is a Bottlerocket node
++	if !isBottlerocketUserdata(currentUserdata) {
++		log.V(4).Info("VM is not using Bottlerocket userdata format, skipping network config", "vm", vmName)
++		return true, nil
++	}
++
++	log.Info("Detected Bottlerocket OS userdata", "vm", vmName)
++
++	// Check if we have static IP configuration (IPAM)
++	hasStaticIP := false
++	var ipamDevices []string
++	for i, device := range virtualMachineCtx.VSphereVM.Spec.Network.Devices {
++		if len(device.AddressesFromPools) > 0 {
++			hasStaticIP = true
++			ipamDevices = append(ipamDevices, fmt.Sprintf("device[%d]", i))
++		}
++	}
++
++	if !hasStaticIP {
++		log.V(4).Info("No IPAM configuration found, Bottlerocket will use DHCP", "vm", vmName)
++		return true, nil
++	}
++
++	log.Info("Found IPAM configuration for Bottlerocket VM", "vm", vmName, "ipamDevices", ipamDevices)
++
++	// Check if network config is already in userdata
++	if strings.Contains(string(currentUserdata), "[settings.network]") {
++		log.V(4).Info("Network configuration already present in userdata, skipping", "vm", vmName)
++		return true, nil
++	}
++
++	// Log network state information
++	log.Info("Generating Bottlerocket network configuration for static IP",
++		"vm", vmName,
++		"networkDeviceCount", len(virtualMachineCtx.State.Network),
++		"specDeviceCount", len(virtualMachineCtx.VSphereVM.Spec.Network.Devices))
++
++	// Log detailed network state for debugging
++	for i, netStatus := range virtualMachineCtx.State.Network {
++		log.V(4).Info("Network interface state",
++			"vm", vmName,
++			"index", i,
++			"macAddress", netStatus.MACAddr,
++			"ipAddrs", netStatus.IPAddrs)
++	}
++
++	// Log device specs for debugging
++	for i, device := range virtualMachineCtx.VSphereVM.Spec.Network.Devices {
++		log.V(4).Info("Network device spec",
++			"vm", vmName,
++			"index", i,
++			"ipAddrs", device.IPAddrs,
++			"gateway4", device.Gateway4,
++			"nameservers", device.Nameservers,
++			"addressesFromPools", len(device.AddressesFromPools))
++	}
 +
 +	// Generate network TOML from current network state
 +	networkTOML, err := bottlerocket.GenerateNetworkTOML(
 +		virtualMachineCtx.State.Network,
 +		virtualMachineCtx.VSphereVM.Spec.Network.Devices,
-+		nil, // IPAM state is already reflected in network devices
 +	)
 +	if err != nil {
++		log.Error(err, "Failed to generate Bottlerocket network TOML", "vm", vmName)
 +		return false, fmt.Errorf("generating Bottlerocket network TOML: %w", err)
 +	}
 +
 +	if networkTOML == "" {
-+		log.V(4).Info("No network configuration to add for Bottlerocket")
-+		return false, nil
++		log.Info("No network configuration generated for Bottlerocket (no interfaces with static IPs)", "vm", vmName)
++		return true, nil
 +	}
 +
-+	log.Info("Appending network configuration to Bottlerocket userdata")
++	log.Info("Generated Bottlerocket network TOML configuration",
++		"vm", vmName,
++		"networkTOMLLength", len(networkTOML))
++	log.V(4).Info("Bottlerocket network TOML content", "vm", vmName, "networkTOML", networkTOML)
 +
 +	// Append network TOML to existing userdata
-+	updatedUserdata := bottlerocket.AppendNetworkToUserdata(virtualMachineCtx.BootstrapData, networkTOML)
++	updatedUserdata := bottlerocket.AppendNetworkToUserdata(currentUserdata, networkTOML)
 +
-+	// Update the VM's userdata with the combined configuration
-+	if err := vms.updateUserdata(ctx, virtualMachineCtx, updatedUserdata); err != nil {
-+		return false, fmt.Errorf("updating Bottlerocket userdata: %w", err)
-+	}
++	log.Info("Appending network configuration to Bottlerocket userdata",
++		"vm", vmName,
++		"originalUserdataLength", len(currentUserdata),
++		"updatedUserdataLength", len(updatedUserdata))
 +
-+	log.Info("Successfully updated Bottlerocket userdata with network configuration")
-+	return true, nil
-+}
-+
-+// updateUserdata updates the VM's guestinfo.userdata
-+func (vms *VMService) updateUserdata(ctx context.Context, virtualMachineCtx *virtualMachineContext, userdata []byte) error {
-+	log := ctrl.LoggerFrom(ctx)
-+
++	// Update the VM's userdata
 +	extraConfig := extra.Config{}
-+	extraConfig.SetCloudInitUserData(userdata)
++	extraConfig.SetCloudInitUserData(updatedUserdata)
 +
-+	log.Info("Updating VM userdata")
++	log.Info("Reconfiguring VM with updated userdata", "vm", vmName)
++
 +	task, err := virtualMachineCtx.Obj.Reconfigure(ctx, types.VirtualMachineConfigSpec{
 +		ExtraConfig: extraConfig,
 +	})
 +	if err != nil {
-+		return fmt.Errorf("reconfiguring VM for userdata update: %w", err)
++		log.Error(err, "Failed to reconfigure VM with updated userdata", "vm", vmName)
++		return false, fmt.Errorf("updating Bottlerocket userdata: %w", err)
 +	}
 +
 +	virtualMachineCtx.VSphereVM.Status.TaskRef = task.Reference().Value
-+	return nil
++	log.Info("Successfully initiated Bottlerocket userdata update, waiting for task completion",
++		"vm", vmName,
++		"taskRef", task.Reference().Value)
++	return false, nil
 +}
 +
- func (vms *VMService) reconcileVSphereVMWhenNetworkIsReady(
- 	ctx context.Context,
- 	virtualMachineCtx *virtualMachineContext,
---
-2.40.1
++// getUserdata retrieves the current userdata from the VM's extraConfig
++func (vms *VMService) getUserdata(ctx context.Context, virtualMachineCtx *virtualMachineContext) ([]byte, error) {
++	var obj mo.VirtualMachine
++	if err := virtualMachineCtx.Obj.Properties(ctx, virtualMachineCtx.Ref, []string{"config.extraConfig"}, &obj); err != nil {
++		return nil, err
++	}
++	for _, ec := range obj.Config.ExtraConfig {
++		if optVal := ec.GetOptionValue(); optVal != nil && optVal.Key == "guestinfo.userdata" {
++			if val, ok := optVal.Value.(string); ok {
++				decoded, err := base64.StdEncoding.DecodeString(val)
++				if err != nil {
++					return []byte(val), nil
++				}
++				return decoded, nil
++			}
++		}
++	}
++	return nil, nil
++}
+-- 
+2.50.1 (Apple Git-155)
 
